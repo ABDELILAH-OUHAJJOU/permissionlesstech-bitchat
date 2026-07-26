@@ -163,7 +163,7 @@ final class AppRuntime: ObservableObject {
     /// depends on its result.
     private func expireAgedMedia() {
         Task(priority: .utility) {
-            BLEIncomingFileStore().expireAgedMedia()
+            BLEIncomingFileStore.shared.expireAgedMedia()
         }
     }
 
