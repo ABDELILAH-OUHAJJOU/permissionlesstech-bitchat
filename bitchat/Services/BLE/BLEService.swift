@@ -6380,6 +6380,9 @@ extension BLEService {
     private func armPendingBackgroundConnects(
         slotReserve: Int = TransportConfig.bleBackgroundPendingConnectSlotReserve
     ) {
+        // Opt-out for people who don't want iOS 26's "accessory would like
+        // to open bitchat" wake prompt (#1427 / #1396). Default stays on.
+        guard BLEProximityWakeSettings.enabled else { return }
         bleQueue.async { [weak self] in
             guard let self,
                   !self.isPanicSuspended,
