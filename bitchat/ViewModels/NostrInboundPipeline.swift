@@ -48,8 +48,25 @@ protocol NostrInboundPipelineContext: AnyObject {
         id: NostrIdentity,
         messageTimestamp: Date
     )
+    func handleLocalSiblingPrivateMessage(
+        _ payload: NoisePayload,
+        conversationPubkey: String,
+        convKey: PeerID,
+        messageTimestamp: Date
+    )
     func handleDelivered(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID)
     func handleReadReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID)
+}
+
+extension NostrInboundPipelineContext {
+    /// Contexts that do not persist private conversations (for example
+    /// performance harnesses) safely drop local-sibling synchronization.
+    func handleLocalSiblingPrivateMessage(
+        _ payload: NoisePayload,
+        conversationPubkey: String,
+        convKey: PeerID,
+        messageTimestamp: Date
+    ) {}
 }
 
 extension ChatViewModel: NostrInboundPipelineContext {
@@ -397,7 +414,9 @@ final class NostrInboundPipeline {
             // claiming to be group traffic over Nostr is ignored.
             // Live voice is mesh-only: latency and relay cost make it
             // meaningless over Nostr.
-            case .verifyChallenge, .verifyResponse, .groupInvite, .groupKeyUpdate, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState:
+            case .verifyChallenge, .verifyResponse, .groupInvite, .groupKeyUpdate,
+                    .vouch, .ndrEvent, .voiceFrame, .privateFile,
+                    .authenticatedPeerState:
                 break
             }
         }
@@ -416,6 +435,28 @@ final class NostrInboundPipeline {
 
         Task.detached(priority: .userInitiated) { [weak self] in
             await self?.processNostrMessage(giftWrap)
+        }
+    }
+
+    @MainActor
+    func handleNdrDecryptedMessage(_ message: NdrDecryptedMessage) {
+        guard let context else { return }
+        let innerEvent = message.event
+        guard !context.hasProcessedNostrEvent(innerEvent.id) else { return }
+        context.recordProcessedNostrEvent(innerEvent.id)
+
+        let wipeGeneration = self.wipeGeneration
+        guard let currentIdentity = context.currentNostrIdentity() else { return }
+        Task { [weak self] in
+            await self?.processDecryptedNostrDMContent(
+                innerEvent.content,
+                senderPubkey: message.senderPubkeyHex,
+                conversationPubkey: message.conversationPubkeyHex,
+                isLocalSiblingCopy: message.isLocalSiblingCopy,
+                rumorTimestamp: innerEvent.created_at,
+                currentIdentity: currentIdentity,
+                wipeGeneration: wipeGeneration
+            )
         }
     }
 
@@ -444,61 +485,104 @@ final class NostrInboundPipeline {
                 giftWrap: giftWrap,
                 recipientIdentity: currentIdentity
             )
-
-            if content.hasPrefix("verify:") {
-                return
-            }
-
-            if content.hasPrefix("bitchat1:") {
-                let packet: BitchatPacket? = await MainActor.run {
-                    Self.decodeEmbeddedBitChatPacket(from: content)
-                }
-                guard let packet else {
-                    SecureLogger.error("Failed to decode embedded BitChat packet from Nostr DM", category: .session)
-                    return
-                }
-
-                let actualSenderNoiseKey: Data? = await MainActor.run {
-                    self.findNoiseKey(for: senderPubkey)
-                }
-                let targetPeerID = PeerID(str: actualSenderNoiseKey?.hexEncodedString()) ?? PeerID(nostr_: senderPubkey)
-
-                if packet.type == MessageType.noiseEncrypted.rawValue,
-                   let payload = NoisePayload.decode(packet.payload) {
-                    let messageTimestamp = Date(timeIntervalSince1970: TimeInterval(rumorTimestamp))
-                    await MainActor.run {
-                        // Drop pre-wipe plaintext if a panic wipe landed
-                        // during the off-main decrypt (see above).
-                        guard self.wipeGeneration == wipeGeneration else { return }
-                        context.registerNostrKeyMapping(senderPubkey, for: targetPeerID)
-
-                        switch payload.type {
-                        case .privateMessage:
-                            context.handlePrivateMessage(
-                                payload,
-                                senderPubkey: senderPubkey,
-                                convKey: targetPeerID,
-                                id: currentIdentity,
-                                messageTimestamp: messageTimestamp
-                            )
-                        case .delivered:
-                            context.handleDelivered(payload, senderPubkey: senderPubkey, convKey: targetPeerID)
-                        case .readReceipt:
-                            context.handleReadReceipt(payload, senderPubkey: senderPubkey, convKey: targetPeerID)
-                        // Group state travels only over mesh Noise sessions
-                        // in v1; group traffic over Nostr is ignored.
-                        // Live voice is mesh-only: latency and relay cost make it
-                        // meaningless over Nostr.
-                        case .verifyChallenge, .verifyResponse, .groupInvite, .groupKeyUpdate, .vouch, .voiceFrame, .privateFile, .authenticatedPeerState:
-                            break
-                        }
-                    }
-                }
-            } else {
-                SecureLogger.debug("Ignoring non-embedded Nostr DM content", category: .session)
-            }
+            await processDecryptedNostrDMContent(
+                content,
+                senderPubkey: senderPubkey,
+                rumorTimestamp: rumorTimestamp,
+                currentIdentity: currentIdentity,
+                wipeGeneration: wipeGeneration
+            )
         } catch {
             SecureLogger.error("Failed to decrypt Nostr message: \(error)", category: .session)
+        }
+    }
+
+    private func processDecryptedNostrDMContent(
+        _ content: String,
+        senderPubkey: String,
+        conversationPubkey: String? = nil,
+        isLocalSiblingCopy: Bool = false,
+        rumorTimestamp: Int,
+        currentIdentity: NostrIdentity,
+        wipeGeneration: UInt64
+    ) async {
+        guard let context else { return }
+        if content.hasPrefix("verify:") {
+            return
+        }
+
+        guard content.hasPrefix("bitchat1:") else {
+            SecureLogger.debug("Ignoring non-embedded Nostr DM content", category: .session)
+            return
+        }
+
+        let packet: BitchatPacket? = await MainActor.run {
+            Self.decodeEmbeddedBitChatPacket(from: content)
+        }
+        guard let packet else {
+            SecureLogger.error("Failed to decode embedded BitChat packet from Nostr DM", category: .session)
+            return
+        }
+
+        let routingPubkey = conversationPubkey ?? senderPubkey
+        let actualSenderNoiseKey: Data? = await MainActor.run {
+            self.findNoiseKey(for: routingPubkey)
+        }
+        let targetPeerID = PeerID(str: actualSenderNoiseKey?.hexEncodedString())
+            ?? PeerID(nostr_: routingPubkey)
+
+        guard packet.type == MessageType.noiseEncrypted.rawValue,
+              let payload = NoisePayload.decode(packet.payload)
+        else {
+            return
+        }
+
+        let messageTimestamp = Date(timeIntervalSince1970: TimeInterval(rumorTimestamp))
+        await MainActor.run {
+            guard self.wipeGeneration == wipeGeneration else { return }
+            context.registerNostrKeyMapping(routingPubkey, for: targetPeerID)
+
+            switch payload.type {
+            case .privateMessage:
+                if isLocalSiblingCopy {
+                    context.handleLocalSiblingPrivateMessage(
+                        payload,
+                        conversationPubkey: routingPubkey,
+                        convKey: targetPeerID,
+                        messageTimestamp: messageTimestamp
+                    )
+                } else {
+                    context.handlePrivateMessage(
+                        payload,
+                        senderPubkey: senderPubkey,
+                        convKey: targetPeerID,
+                        id: currentIdentity,
+                        messageTimestamp: messageTimestamp
+                    )
+                }
+            case .delivered:
+                if !isLocalSiblingCopy {
+                    context.handleDelivered(
+                        payload,
+                        senderPubkey: senderPubkey,
+                        convKey: targetPeerID
+                    )
+                }
+            case .readReceipt:
+                if !isLocalSiblingCopy {
+                    context.handleReadReceipt(
+                        payload,
+                        senderPubkey: senderPubkey,
+                        convKey: targetPeerID
+                    )
+                }
+            // These payloads are mesh-only and must never be tunneled through
+            // either private-relay envelope.
+            case .verifyChallenge, .verifyResponse, .groupInvite, .groupKeyUpdate,
+                    .vouch, .ndrEvent, .voiceFrame, .privateFile,
+                    .authenticatedPeerState:
+                break
+            }
         }
     }
 

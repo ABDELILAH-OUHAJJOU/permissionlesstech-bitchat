@@ -65,6 +65,15 @@ struct MeshTopologySnapshot: Equatable {
     let edges: [MeshTopologyEdge]
 }
 
+/// Capability proof carried inside one exact authenticated Noise generation.
+/// Public announce capabilities are discovery hints and must never authorize
+/// generation-sensitive payloads such as double-ratchet bootstrap.
+struct AuthenticatedPeerTransportState: Equatable {
+    let capabilities: PeerCapabilities
+    let sessionGeneration: UUID
+    let noisePublicKey: Data
+}
+
 enum TransportEvent: @unchecked Sendable {
     case messageReceived(BitchatMessage)
     case publicMessageReceived(peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)
@@ -81,6 +90,9 @@ enum TransportEvent: @unchecked Sendable {
     case peerSnapshotsUpdated([TransportPeerSnapshot])
     case messageDeliveryStatusUpdated(messageID: String, status: DeliveryStatus)
     case bluetoothStateUpdated(CBManagerState)
+    /// A new authenticated peer-state proof was accepted for the current
+    /// Noise generation. Identical echo packets do not re-emit this event.
+    case authenticatedPeerTransportStateUpdated(PeerID)
 }
 
 /// Downgrade-safe decision for a private-media recipient. Callers ask before
@@ -260,10 +272,22 @@ protocol Transport: AnyObject {
     func sendVerifyChallenge(to peerID: PeerID, noiseKeyHex: String, nonceA: Data)
     func sendVerifyResponse(to peerID: PeerID, noiseKeyHex: String, nonceA: Data)
 
+    // Double-ratchet bootstrap exchanged out of band over authenticated Noise.
+    func sendNdrEvent(
+        to peerID: PeerID,
+        eventJson: String,
+        expectedTransportState: AuthenticatedPeerTransportState
+    )
+
     // Vouching / transitive verification (optional for transports)
     /// Capabilities the peer advertised in its last verified announce;
     /// empty for peers that predate the capabilities TLV.
     func peerCapabilities(_ peerID: PeerID) -> PeerCapabilities
+    /// Capabilities and static identity authenticated by the exact current
+    /// Noise generation. Nil while proof is absent, stale, or rekeying.
+    func authenticatedPeerTransportState(
+        _ peerID: PeerID
+    ) -> AuthenticatedPeerTransportState?
     func privateMediaSendPolicy(to peerID: PeerID) -> PrivateMediaSendPolicy
     /// The exact current Noise generation that authenticated both encrypted
     /// private media (bit 8) and durable receipts/retry (bit 9).
@@ -343,10 +367,20 @@ extension Transport {
 
     func sendVerifyChallenge(to peerID: PeerID, noiseKeyHex: String, nonceA: Data) {}
     func sendVerifyResponse(to peerID: PeerID, noiseKeyHex: String, nonceA: Data) {}
+    func sendNdrEvent(
+        to peerID: PeerID,
+        eventJson: String,
+        expectedTransportState: AuthenticatedPeerTransportState
+    ) {}
     func sendGroupInvite(_ statePayload: Data, to peerID: PeerID) {}
     func sendGroupKeyUpdate(_ statePayload: Data, to peerID: PeerID) {}
     func broadcastGroupMessage(_ envelope: Data) {}
     func peerCapabilities(_ peerID: PeerID) -> PeerCapabilities { [] }
+    func authenticatedPeerTransportState(
+        _ peerID: PeerID
+    ) -> AuthenticatedPeerTransportState? {
+        nil
+    }
     func privateMediaSendPolicy(to peerID: PeerID) -> PrivateMediaSendPolicy { .blockedDowngrade }
     func authenticatedPrivateMediaReceiptSessionGeneration(
         to peerID: PeerID
@@ -445,6 +479,8 @@ extension BitchatDelegate {
             didUpdateMessageDeliveryStatus(messageID, status: status)
         case .bluetoothStateUpdated(let state):
             didUpdateBluetoothState(state)
+        case .authenticatedPeerTransportStateUpdated:
+            break
         }
     }
 }

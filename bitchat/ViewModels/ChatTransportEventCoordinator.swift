@@ -84,6 +84,15 @@ protocol ChatTransportEventContext: AnyObject {
     func handleGroupInvitePayload(from peerID: PeerID, payload: Data)
     func handleGroupKeyUpdatePayload(from peerID: PeerID, payload: Data)
     func handleVouchPayload(from peerID: PeerID, payload: Data)
+
+    // MARK: Double-ratchet bootstrap
+    func bootstrapDoubleRatchetIfNeeded(for peerID: PeerID)
+    func handleNdrEventPayload(from peerID: PeerID, payload: Data)
+}
+
+extension ChatTransportEventContext {
+    func bootstrapDoubleRatchetIfNeeded(for _: PeerID) {}
+    func handleNdrEventPayload(from _: PeerID, payload _: Data) {}
 }
 
 extension ChatViewModel: ChatTransportEventContext {
@@ -165,6 +174,128 @@ extension ChatViewModel: ChatTransportEventContext {
 
     func handleVouchPayload(from peerID: PeerID, payload: Data) {
         vouchCoordinator.handleVouchPayload(from: peerID, payload: payload)
+    }
+
+    func bootstrapDoubleRatchetIfNeeded(for peerID: PeerID) {
+        guard ndrService.isRolloutEnabled,
+              let authenticated =
+                meshService.authenticatedPeerTransportState(peerID),
+              authenticated.capabilities.contains(.doubleRatchet),
+              let relationship = FavoritesPersistenceService.shared.getFavoriteStatus(
+                for: authenticated.noisePublicKey
+              ),
+              relationship.isMutual,
+              let peerNostrKey = relationship.peerNostrPublicKey,
+              let peerPubkeyHex = Self.ndrNostrPubkeyHex(from: peerNostrKey),
+              let currentIdentity = try? idBridge.getCurrentNostrIdentity()
+        else {
+            return
+        }
+
+        ndrService.configureIfNeeded(identity: currentIdentity)
+        guard !ndrService.hasActiveSession(with: peerPubkeyHex),
+              let invite = ndrService.currentInviteEventJson()
+        else {
+            return
+        }
+
+        SecureLogger.debug(
+            "NDR: OOB invite -> \(peerID.id.prefix(8))… peer=\(peerPubkeyHex.prefix(8))…",
+            category: .session
+        )
+        meshService.sendNdrEvent(
+            to: peerID,
+            eventJson: invite,
+            expectedTransportState: authenticated
+        )
+    }
+
+    func handleNdrEventPayload(from peerID: PeerID, payload: Data) {
+        guard ndrService.isRolloutEnabled,
+              let eventJson = String(data: payload, encoding: .utf8),
+              !eventJson.isEmpty,
+              let authenticated =
+                meshService.authenticatedPeerTransportState(peerID),
+              authenticated.capabilities.contains(.doubleRatchet),
+              let relationship = FavoritesPersistenceService.shared.getFavoriteStatus(
+                for: authenticated.noisePublicKey
+              ),
+              relationship.isMutual,
+              let peerNostrKey = relationship.peerNostrPublicKey,
+              let peerPubkeyHex = Self.ndrNostrPubkeyHex(from: peerNostrKey),
+              let currentIdentity = try? idBridge.getCurrentNostrIdentity()
+        else {
+            return
+        }
+
+        let isExpectedBindingCurrent: () -> Bool = { [weak self] in
+            self?.isCurrentDoubleRatchetBinding(
+                peerID: peerID,
+                expectedTransportState: authenticated,
+                expectedPeerPubkeyHex: peerPubkeyHex
+            ) == true
+        }
+        let sendIfExpectedBindingCurrent: (String) -> Void = { [weak self] response in
+            guard let self,
+                  isExpectedBindingCurrent()
+            else {
+                return
+            }
+            self.meshService.sendNdrEvent(
+                to: peerID,
+                eventJson: response,
+                expectedTransportState: authenticated
+            )
+        }
+
+        ndrService.configureIfNeeded(identity: currentIdentity)
+        for response in ndrService.processOutOfBandEventJson(
+            eventJson,
+            expectedPeerPubkeyHex: peerPubkeyHex,
+            authorization: isExpectedBindingCurrent,
+            deferredResponseHandler: sendIfExpectedBindingCurrent
+        ) {
+            sendIfExpectedBindingCurrent(response)
+        }
+    }
+
+    private func isCurrentDoubleRatchetBinding(
+        peerID: PeerID,
+        expectedTransportState: AuthenticatedPeerTransportState,
+        expectedPeerPubkeyHex: String
+    ) -> Bool {
+        guard meshService.authenticatedPeerTransportState(peerID) == expectedTransportState,
+              expectedTransportState.capabilities.contains(.doubleRatchet),
+              let relationship = FavoritesPersistenceService.shared.getFavoriteStatus(
+                for: expectedTransportState.noisePublicKey
+              ),
+              relationship.isMutual,
+              let peerNostrKey = relationship.peerNostrPublicKey,
+              Self.ndrNostrPubkeyHex(from: peerNostrKey) == expectedPeerPubkeyHex
+        else {
+            return false
+        }
+        return true
+    }
+
+    private static func ndrNostrPubkeyHex(from npubOrHex: String) -> String? {
+        if npubOrHex.hasPrefix("npub") {
+            guard let (hrp, data) = try? Bech32.decode(npubOrHex),
+                  hrp == "npub",
+                  data.count == 32
+            else {
+                return nil
+            }
+            return data.hexEncodedString()
+        }
+
+        let lowered = npubOrHex.lowercased()
+        guard lowered.count == 64,
+              lowered.allSatisfy(\.isHexDigit)
+        else {
+            return nil
+        }
+        return lowered
     }
 }
 
@@ -281,6 +412,7 @@ final class ChatTransportEventCoordinator {
 
         context.flushRouterOutbox(for: peerID)
         context.retryCourierDeposits(via: peerID)
+        context.bootstrapDoubleRatchetIfNeeded(for: peerID)
     }
 
     func didDisconnectFromPeer(_ peerID: PeerID) {
@@ -501,6 +633,9 @@ private extension ChatTransportEventCoordinator {
 
         case .vouch:
             context.handleVouchPayload(from: peerID, payload: payload)
+
+        case .ndrEvent:
+            context.handleNdrEventPayload(from: peerID, payload: payload)
 
         case .voiceFrame:
             context.handleVoiceFramePayload(from: peerID, payload: payload, timestamp: timestamp)

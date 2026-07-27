@@ -62,6 +62,12 @@ extension ChatViewModel {
 
     @MainActor
     func setupNostrMessageHandling() {
+        if let currentIdentity = try? idBridge.getCurrentNostrIdentity() {
+            ndrService.onDecryptedMessage = { [weak self] message in
+                self?.nostrCoordinator.inbound.handleNdrDecryptedMessage(message)
+            }
+            ndrService.configureIfNeeded(identity: currentIdentity)
+        }
         nostrCoordinator.subscriptions.setupNostrMessageHandling()
     }
 
