@@ -31,9 +31,11 @@ final class BLEFragmentHandler {
         self.environment = environment
     }
 
-    func handle(_ packet: BitchatPacket, from peerID: PeerID) {
+    /// Returns whether the fragment is safe to propagate to other peers.
+    @discardableResult
+    func handle(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         let env = environment
-        guard let header = BLEFragmentHeader(packet: packet) else { return }
+        guard let header = BLEFragmentHeader(packet: packet) else { return false }
 
         // Sync replay legitimately hands us our own fragments back (the RSR
         // ttl=0 restore path): after a relaunch the fragment store starts
@@ -45,18 +47,25 @@ final class BLEFragmentHandler {
             if header.isBroadcastFragment {
                 env.trackPacketSeen(packet)
             }
-            return
-        }
-
-        if header.isBroadcastFragment {
-            env.trackPacketSeen(packet)
+            return false
         }
 
         let assemblyResult = env.appendFragment(header)
 
         logFragmentAssemblyResult(assemblyResult)
 
-        guard case let .complete(completedHeader, reassembled, _) = assemblyResult else { return }
+        // A locally rejected conflict must not enter the gossip archive or
+        // relay path, where another peer could accept the poisoned variant
+        // first and make it authoritative for that stream.
+        if case .conflicting = assemblyResult {
+            return false
+        }
+
+        if header.isBroadcastFragment {
+            env.trackPacketSeen(packet)
+        }
+
+        guard case let .complete(completedHeader, reassembled, _) = assemblyResult else { return true }
 
         // Decode the original packet bytes we reassembled, so flags/compression are preserved
         if var originalPacket = BinaryProtocol.decode(reassembled) {
@@ -73,6 +82,8 @@ final class BLEFragmentHandler {
         } else {
             SecureLogger.error("❌ Failed to decode reassembled packet (type=\(completedHeader.originalType), total=\(completedHeader.total))", category: .session)
         }
+
+        return true
     }
 
     private func logFragmentAssemblyResult(_ result: BLEFragmentAssemblyBuffer.AppendResult) {
@@ -95,6 +106,23 @@ final class BLEFragmentHandler {
             logStartedIfNeeded(header: header, started: started)
             SecureLogger.warning(
                 "🚫 Fragment assembly exceeds size limit (\(projectedSize) bytes > \(limit)), evicting. Type=\(header.originalType) Index=\(header.index)/\(header.total)",
+                category: .security
+            )
+
+        case let .conflicting(header, reason):
+            let detail: String
+            switch reason {
+            case let .total(expected, actual):
+                detail = "total expected=\(expected) actual=\(actual)"
+            case let .originalType(expected, actual):
+                detail = "type expected=\(expected) actual=\(actual)"
+            case let .broadcastScope(expected, actual):
+                detail = "broadcast expected=\(expected) actual=\(actual)"
+            case let .fragmentData(index):
+                detail = "different bytes for index=\(index)"
+            }
+            SecureLogger.warning(
+                "🚫 Conflicting fragment ignored. Stream=\(header.idLogString) \(detail)",
                 category: .security
             )
         }

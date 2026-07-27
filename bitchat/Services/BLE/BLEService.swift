@@ -6886,14 +6886,8 @@ extension BLEService {
         }
     }
     
-    private func handleFragment(_ packet: BitchatPacket, from peerID: PeerID) {
-        if DispatchQueue.getSpecific(key: messageQueueKey) != nil {
-            fragmentHandler.handle(packet, from: peerID)
-        } else {
-            messageQueue.async(flags: .barrier) { [weak self] in
-                self?.fragmentHandler.handle(packet, from: peerID)
-            }
-        }
+    private func handleFragment(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+        fragmentHandler.handle(packet, from: peerID)
     }
 
     /// Builds the fragment handler environment. All queue hops stay here so
@@ -7039,7 +7033,7 @@ extension BLEService {
             handleNoiseEncrypted(packet, from: senderID)
             
         case .fragment:
-            handleFragment(packet, from: senderID)
+            guard handleFragment(packet, from: senderID) else { return }
             
         case .fileTransfer:
             // Broadcast files that fail sender authentication must not spread

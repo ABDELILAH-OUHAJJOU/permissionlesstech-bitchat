@@ -45,11 +45,12 @@ struct BLEFragmentHandlerTests {
         let handler = makeHandler(recorder: recorder)
         let packet = makeFragmentPacket(sender: localPeerID, index: 0, total: 2)
 
-        handler.handle(packet, from: localPeerID)
+        let shouldRelay = handler.handle(packet, from: localPeerID)
 
         // Sync replay hands own fragments back after a relaunch; they must
         // re-enter the sync store (so the next round's filter covers them
         // and redelivery stops) without being reassembled.
+        #expect(!shouldRelay)
         #expect(recorder.trackedPackets.count == 1)
         #expect(recorder.appendedHeaders.isEmpty)
         #expect(recorder.reinjectedPackets.isEmpty)
@@ -69,8 +70,9 @@ struct BLEFragmentHandlerTests {
             ttl: TransportConfig.messageTTLDefault
         )
 
-        handler.handle(packet, from: remotePeerID)
+        let shouldRelay = handler.handle(packet, from: remotePeerID)
 
+        #expect(!shouldRelay)
         #expect(recorder.trackedPackets.isEmpty)
         #expect(recorder.appendedHeaders.isEmpty)
     }
@@ -82,8 +84,9 @@ struct BLEFragmentHandlerTests {
         let chunk = Data([0xDE, 0xAD, 0xBE, 0xEF])
         let packet = makeFragmentPacket(sender: remotePeerID, index: 0, total: 3, chunk: chunk)
 
-        handler.handle(packet, from: remotePeerID)
+        let shouldRelay = handler.handle(packet, from: remotePeerID)
 
+        #expect(shouldRelay)
         #expect(recorder.trackedPackets.count == 1)
         #expect(recorder.appendedHeaders.count == 1)
         #expect(recorder.appendedHeaders.first?.index == 0)
@@ -105,10 +108,29 @@ struct BLEFragmentHandlerTests {
             recipientID: Data(hexString: localPeerID.id)
         )
 
-        handler.handle(packet, from: remotePeerID)
+        let shouldRelay = handler.handle(packet, from: remotePeerID)
 
+        #expect(shouldRelay)
         #expect(recorder.trackedPackets.isEmpty)
         #expect(recorder.appendedHeaders.count == 1)
+    }
+
+    @Test
+    func conflictingBroadcastFragmentIsNeitherTrackedNorRelayed() {
+        let recorder = Recorder()
+        recorder.appendResult = { header in
+            .conflicting(header: header, reason: .fragmentData(index: header.index))
+        }
+        let handler = makeHandler(recorder: recorder)
+        let packet = makeFragmentPacket(sender: remotePeerID, index: 0, total: 2)
+
+        let shouldRelay = handler.handle(packet, from: remotePeerID)
+
+        #expect(!shouldRelay)
+        #expect(recorder.appendedHeaders.count == 1)
+        #expect(recorder.trackedPackets.isEmpty)
+        #expect(recorder.ingressChecks.isEmpty)
+        #expect(recorder.reinjectedPackets.isEmpty)
     }
 
     @Test
